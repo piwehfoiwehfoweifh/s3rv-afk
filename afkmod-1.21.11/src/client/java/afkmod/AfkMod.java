@@ -87,6 +87,7 @@ public class AfkMod implements ClientModInitializer {
 
     // On/off switches that are not HUD pieces
     private boolean hudOn = true;
+    private boolean spotifyStarted = false;
     private boolean weatherNotifier, jumpCircles, fpsBooster;
     private boolean wasRaining, wasThundering, wasOnGround = true;
     private CloudStatus oldClouds;
@@ -103,6 +104,8 @@ public class AfkMod implements ClientModInitializer {
     private volatile Track track;
     private volatile byte[] newCover;   // PNG waiting to be loaded, empty = no cover
     private boolean hasCover = false;
+    private NativeImage coverSource;    // full quality copy
+    private int coverSize = 0;          // size of the texture currently on screen
     private volatile String spotifyStatus = "Spotify: not playing";
 
     @Override
@@ -142,11 +145,13 @@ public class AfkMod implements ClientModInitializer {
                     graphics.fill(x, y + 2, x + 1, y + len + 2, crossHud.color);
                 });
 
-        startSpotifyThread();
-
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             loadCover(client);
             tickVisuals(client);
+            if (!spotifyStarted && hudOn && spotifyHud.on) {
+                spotifyStarted = true;
+                startSpotifyThread();
+            }
             while (toggle.consumeClick()) toggleAfk();
             while (menu.consumeClick()) client.setScreen(new Menu());
 
@@ -275,7 +280,10 @@ public class AfkMod implements ClientModInitializer {
         hud.h = 52;
         if (hud.background) card(g, 0, 0, 180, 52, 0xC0101014);
         if (hasCover) {
-            g.blit(RenderPipelines.GUI_TEXTURED, COVER, 5, 5, 0, 0, 42, 42, 42, 42);
+            int size = Math.max(1, (int) Math.round(
+                    42 * hud.scale * Minecraft.getInstance().getWindow().getGuiScale()));
+            fitCover(size);
+            g.blit(RenderPipelines.GUI_TEXTURED, COVER, 5, 5, 0, 0, 42, 42, size, size, size, size);
         } else {
             card(g, 5, 5, 42, 42, 0xFF282828);
         }
@@ -347,14 +355,43 @@ public class AfkMod implements ClientModInitializer {
         if (png == null) return;
         newCover = null;
         hasCover = false;
+        coverSize = 0;
+        if (coverSource != null) coverSource.close();
+        coverSource = null;
         if (png.length == 0) return;
         try {
-            NativeImage image = NativeImage.read(png);
-            client.getTextureManager().register(COVER, new DynamicTexture(() -> "afkmod cover", image));
+            coverSource = NativeImage.read(png);
             hasCover = true;
         } catch (Exception ignored) {
             // keep the blank square
         }
+    }
+
+    // Shrinks the cover to exactly the number of screen pixels it covers, so it stays sharp
+    private void fitCover(int size) {
+        if (size == coverSize) return;
+        int w = coverSource.getWidth(), h = coverSource.getHeight();
+        NativeImage image = new NativeImage(size, size, false);
+        for (int x = 0; x < size; x++) {
+            int x0 = x * w / size, x1 = Math.max(x0 + 1, (x + 1) * w / size);
+            for (int y = 0; y < size; y++) {
+                int y0 = y * h / size, y1 = Math.max(y0 + 1, (y + 1) * h / size);
+                int r = 0, g = 0, b = 0, n = 0;
+                for (int sx = x0; sx < x1; sx++) {
+                    for (int sy = y0; sy < y1; sy++) {
+                        int c = coverSource.getPixel(sx, sy);
+                        r += (c >> 16) & 255;
+                        g += (c >> 8) & 255;
+                        b += c & 255;
+                        n++;
+                    }
+                }
+                image.setPixel(x, y, 0xFF000000 | (r / n) << 16 | (g / n) << 8 | (b / n));
+            }
+        }
+        Minecraft.getInstance().getTextureManager().register(COVER,
+                new DynamicTexture(() -> "afkmod cover", image));
+        coverSize = size;
     }
 
     // Asks Windows what Spotify is playing, once a second.
@@ -377,6 +414,9 @@ public class AfkMod implements ClientModInitializer {
         Add-Type -AssemblyName System.Web
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $lastArt = ''
+        $songKey = ''
+        $tries = 0
+        $art = ''
         $webKey = ''
         $webArt = ''
         while (Get-Process -Id $gamePid -ErrorAction SilentlyContinue) {
@@ -388,13 +428,17 @@ public class AfkMod implements ClientModInitializer {
                     $playing = [string]$s.GetPlaybackInfo().PlaybackStatus -eq 'Playing'
                     $pos = $line.Position.TotalMilliseconds
                     if ($playing) { $pos += ([DateTimeOffset]::Now - $line.LastUpdatedTime).TotalMilliseconds }
-                    $art = ''
+                    # only read the cover for a new song (a few tries, as it can arrive late)
+                    $newKey = "$($m.Artist)|$($m.Title)"
+                    if ($newKey -ne $songKey) { $songKey = $newKey; $tries = 0; $art = '' }
+                    $tries++
+                    if ($tries -le 4) {
                     try {
                         if ($m.Thumbnail) {
                             $ras = Await ($m.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
                             $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($ras)
                             $img = [System.Drawing.Image]::FromStream($stream)
-                            $small = New-Object System.Drawing.Bitmap $img, 42, 42
+                            $small = New-Object System.Drawing.Bitmap $img, 512, 512
                             $out = New-Object System.IO.MemoryStream
                             $small.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
                             $art = [Convert]::ToBase64String($out.ToArray())
@@ -411,9 +455,9 @@ public class AfkMod implements ClientModInitializer {
                                 $q = [System.Web.HttpUtility]::UrlEncode($key)
                                 $found = Invoke-RestMethod "https://itunes.apple.com/search?media=music&limit=1&term=$q" -TimeoutSec 4
                                 if ($found.resultCount -gt 0) {
-                                    $bytes = (New-Object Net.WebClient).DownloadData($found.results[0].artworkUrl100)
+                                    $bytes = (New-Object Net.WebClient).DownloadData(($found.results[0].artworkUrl100 -replace '100x100', '600x600'))
                                     $img = [System.Drawing.Image]::FromStream((New-Object System.IO.MemoryStream (,$bytes)))
-                                    $small = New-Object System.Drawing.Bitmap $img, 42, 42
+                                    $small = New-Object System.Drawing.Bitmap $img, 512, 512
                                     $out = New-Object System.IO.MemoryStream
                                     $small.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
                                     $webArt = [Convert]::ToBase64String($out.ToArray())
@@ -423,11 +467,13 @@ public class AfkMod implements ClientModInitializer {
                         }
                         $art = $webArt
                     }
+                    }
                     $send = '='
                     if ($art -ne $lastArt) { $send = $art; $lastArt = $art }
                     [Console]::WriteLine("$(B64 $m.Title)|$(B64 $m.Artist)|$([long]$pos)|$([long]$line.EndTime.TotalMilliseconds)|$([int]$playing)|$send")
                 } else {
                     $lastArt = ''
+                    $songKey = ''
                     [Console]::WriteLine('none')
                 }
             } catch {
@@ -521,6 +567,7 @@ public class AfkMod implements ClientModInitializer {
         }
     }
 
+    private static final Identifier WHEEL = Identifier.fromNamespaceAndPath("afkmod", "wheel");
     private static final String[] TITLES = {"Visuals", "Client", "Themes"};
     private static final String[][] ENTRIES = {
         {"Custom Crosshair", "Weather Notifier", "Jump Circles", "FPS", "Coordinates"},
@@ -574,6 +621,12 @@ public class AfkMod implements ClientModInitializer {
         private int grabX, grabY;
         private final float[] hsb = new float[3];   // colour of the selected piece
         private int picking = 0;                    // 1 = wheel, 2 = brightness bar
+        private float wheelBrightness = -1;
+
+        // animation state: 0 to 1
+        private final java.util.Map<String, Float> slide = new java.util.HashMap<>();
+        private long lastFrame = System.nanoTime();
+        private float open = 0;
 
         Menu() {
             super(Component.literal("s3rv1v3r's AFK"));
@@ -599,16 +652,28 @@ public class AfkMod implements ClientModInitializer {
             super.render(g, mouseX, mouseY, delta);
             if (hudOn) for (Hud hud : huds) if (hud.on && movable(hud)) drawHud(g, hud);
 
+            // same speed at any frame rate
+            long now = System.nanoTime();
+            float step = 1 - (float) Math.exp(-(now - lastFrame) / 60_000_000.0);
+            lastFrame = now;
+            open += (1 - open) * step;
+
             for (int c = 0; c < TITLES.length; c++) {
-                int x = columnX(c), y = 20;
+                int x = columnX(c);
+                // columns drop in one after another
+                int y = 20 - Math.round((1 - open) * (14 + c * 10));
                 String[] names = ENTRIES[c];
                 card(g, x, y, 114, 22 + names.length * 18, 0xF0131318);
-                long active = java.util.Arrays.stream(names).filter(n -> isOn(n)).count();
+                int active = 0;
+                for (String name : names) if (isOn(name)) active++;
                 String count = active + "/" + names.length;
                 g.drawString(font, TITLES[c], x + 7, y + 7, 0xFFFFFFFF, false);
                 g.drawString(font, count, x + 107 - font.width(count), y + 7, 0xFF8A8A92, false);
                 for (int i = 0; i < names.length; i++) {
                     int ry = y + 20 + i * 18;
+                    float t = slide.getOrDefault(names[i], isOn(names[i]) ? 1f : 0f);
+                    t += ((isOn(names[i]) ? 1 : 0) - t) * step;
+                    slide.put(names[i], t);
                     boolean on = isOn(names[i]);
                     boolean hover = inside(mouseX, mouseY, x + 3, ry, 108, 17);
                     card(g, x + 3, ry, 108, 17, hover ? 0xFF2C2C36 : 0xFF1E1E26);
@@ -623,7 +688,7 @@ public class AfkMod implements ClientModInitializer {
                         g.drawString(font, "...", x + 98, ry + 4, themeHud.color, false);
                     } else {
                         card(g, x + 91, ry + 4, 17, 9, on ? themeHud.color : 0xFF45454F);
-                        card(g, x + (on ? 100 : 92), ry + 5, 7, 7, 0xFFFFFFFF);
+                        card(g, x + 92 + Math.round(t * 8), ry + 5, 7, 7, 0xFFFFFFFF);
                     }
                 }
             }
@@ -649,17 +714,26 @@ public class AfkMod implements ClientModInitializer {
             java.awt.Color.RGBtoHSB((c >> 16) & 255, (c >> 8) & 255, c & 255, hsb);
         }
 
-        // Around the wheel picks the colour, distance from the middle picks how strong it is
-        private void drawWheel(GuiGraphics g, int cx, int cy) {
-            for (int dx = -32; dx < 32; dx += 2) {
-                for (int dy = -32; dy < 32; dy += 2) {
-                    double dist = Math.hypot(dx + 1, dy + 1);
-                    if (dist > 32) continue;
-                    float hue = (float) (Math.atan2(dy + 1, dx + 1) / (Math.PI * 2));
-                    g.fill(cx + dx, cy + dy, cx + dx + 2, cy + dy + 2,
-                            java.awt.Color.HSBtoRGB(hue, (float) (dist / 32), hsb[2]));
+        private void buildWheel(float brightness) {
+            NativeImage image = new NativeImage(64, 64, true);
+            for (int x = 0; x < 64; x++) {
+                for (int y = 0; y < 64; y++) {
+                    double dx = x - 31.5, dy = y - 31.5;
+                    double dist = Math.hypot(dx, dy);
+                    float hue = (float) (Math.atan2(dy, dx) / (Math.PI * 2));
+                    image.setPixel(x, y, dist > 32 ? 0
+                            : java.awt.Color.HSBtoRGB(hue, (float) (dist / 32), brightness));
                 }
             }
+            minecraft.getTextureManager().register(WHEEL,
+                    new DynamicTexture(() -> "afkmod wheel", image));
+            wheelBrightness = brightness;
+        }
+
+        // Around the wheel picks the colour, distance from the middle picks how strong it is
+        private void drawWheel(GuiGraphics g, int cx, int cy) {
+            if (wheelBrightness != hsb[2]) buildWheel(hsb[2]);
+            g.blit(RenderPipelines.GUI_TEXTURED, WHEEL, cx - 32, cy - 32, 0, 0, 64, 64, 64, 64);
             double angle = hsb[0] * Math.PI * 2;
             int mx = cx + (int) Math.round(Math.cos(angle) * hsb[1] * 31);
             int my = cy + (int) Math.round(Math.sin(angle) * hsb[1] * 31);
