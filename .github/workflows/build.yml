@@ -24,5 +24,5 @@ jobs:
           sh ./gradlew build
       - uses: actions/upload-artifact@v4
         with:
-          name: afkmod
+          name: s3rv1v3r's afk
           path: '**/build/libs/*.jar'
