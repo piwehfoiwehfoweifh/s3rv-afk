@@ -30,6 +30,8 @@ public class AfkMod implements ClientModInitializer {
     private int actionTimer = 0;
     private int rejoinTimer = 0;
     private int hubTimer = 0;
+    private int afkTimer = 0;           // counts down to /afk after picking Survival
+    private boolean afkSent = false;    // stop moving once /afk has been run
 
     @Override
     public void onInitializeClient() {
@@ -46,6 +48,8 @@ public class AfkMod implements ClientModInitializer {
             while (toggle.consumeClick()) {
                 enabled = !enabled;
                 actionTimer = 0;
+                afkTimer = 0;
+                afkSent = false;
             }
 
             if (client.getCurrentServer() != null && client.player != null) {
@@ -55,6 +59,8 @@ public class AfkMod implements ClientModInitializer {
             if (!enabled) return;
 
             if (client.screen instanceof DisconnectedScreen && lastServer != null) {
+                afkTimer = 0;
+                afkSent = false;
                 if (++rejoinTimer >= REJOIN_TICKS) {
                     rejoinTimer = 0;
                     ConnectScreen.startConnecting(new TitleScreen(), client,
@@ -65,6 +71,16 @@ public class AfkMod implements ClientModInitializer {
             rejoinTimer = 0;
 
             if (handleHub(client)) return;
+
+            if (afkTimer > 0) {
+                // wait until Survival has loaded, then run /afk once
+                if (client.player != null && client.screen == null && --afkTimer == 0) {
+                    client.player.connection.sendCommand("afk");
+                    afkSent = true;
+                }
+                return;
+            }
+            if (afkSent) return;
 
             if (client.player != null && ++actionTimer >= ACTION_TICKS) {
                 actionTimer = 0;
@@ -90,6 +106,8 @@ public class AfkMod implements ClientModInitializer {
                         hubTimer = 0;
                         client.gameMode.handleInventoryMouseClick(screen.getMenu().containerId,
                                 slot.index, 0, ClickType.PICKUP, client.player);
+                        afkTimer = 10 * 20;
+                        afkSent = false;
                     }
                     return true;
                 }
