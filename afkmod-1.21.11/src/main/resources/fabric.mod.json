@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "afkmod",
+  "version": "${version}",
+  "name": "AFK Mod",
+  "description": "Press K to toggle AFK mode, with a HUD and auto-rejoin.",
+  "environment": "client",
+  "entrypoints": { "client": ["afkmod.AfkMod"] },
+  "depends": { "fabricloader": "*", "minecraft": "1.21.11", "fabric-api": "*", "java": ">=21" }
+}
