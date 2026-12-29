@@ -10,10 +10,15 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.Items;
 import org.lwjgl.glfw.GLFW;
 
 public class AfkMod implements ClientModInitializer {
@@ -24,6 +29,7 @@ public class AfkMod implements ClientModInitializer {
     private ServerData lastServer;
     private int actionTimer = 0;
     private int rejoinTimer = 0;
+    private int hubTimer = 0;
 
     @Override
     public void onInitializeClient() {
@@ -58,6 +64,8 @@ public class AfkMod implements ClientModInitializer {
             }
             rejoinTimer = 0;
 
+            if (handleHub(client)) return;
+
             if (client.player != null && ++actionTimer >= ACTION_TICKS) {
                 actionTimer = 0;
                 client.player.setYRot(client.player.getYRot() + 45);
@@ -65,5 +73,44 @@ public class AfkMod implements ClientModInitializer {
                 if (client.player.onGround()) client.player.jumpFromGround();
             }
         });
+    }
+
+    // In the hub: right click the compass, then click the item named "Survival".
+    private boolean handleHub(Minecraft client) {
+        if (client.player == null || client.gameMode == null) return false;
+
+        // The compass menu is open
+        if (client.screen instanceof AbstractContainerScreen<?> screen
+                && !(client.screen instanceof InventoryScreen)) {
+            for (Slot slot : screen.getMenu().slots) {
+                if (slot.container == client.player.getInventory()) continue;
+                String name = slot.getItem().getHoverName().getString().toLowerCase();
+                if (name.contains("survival")) {
+                    if (++hubTimer >= 20) {
+                        hubTimer = 0;
+                        client.gameMode.handleInventoryMouseClick(screen.getMenu().containerId,
+                                slot.index, 0, ClickType.PICKUP, client.player);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (client.screen != null) return false;
+
+        // Look for the compass in the hotbar
+        for (int i = 0; i < 9; i++) {
+            if (client.player.getInventory().getItem(i).is(Items.COMPASS)) {
+                if (++hubTimer >= 5 * 20) {
+                    hubTimer = 0;
+                    client.player.getInventory().setSelectedSlot(i);
+                    client.gameMode.useItem(client.player, InteractionHand.MAIN_HAND);
+                }
+                return true;
+            }
+        }
+        hubTimer = 0;
+        return false;
     }
 }
