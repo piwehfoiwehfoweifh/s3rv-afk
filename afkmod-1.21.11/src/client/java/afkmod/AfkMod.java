@@ -34,6 +34,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
+import java.util.Properties;
+import net.fabricmc.loader.api.FabricLoader;
 
 public class AfkMod implements ClientModInitializer {
     private static final int ACTION_TICKS = 30 * 20;    // move every 30 seconds
@@ -49,8 +51,31 @@ public class AfkMod implements ClientModInitializer {
 
     // Menu settings
     private boolean autoRejoin = true;
-    private boolean showAfkHud = true;
-    private volatile boolean showSpotify = true;
+
+    // Movable HUD pieces
+    private static final int[] COLORS = {0xFF1ED760, 0xFF55CCFF, 0xFFFF5CA8, 0xFFFFAA33,
+                                         0xFFB57CFF, 0xFFFF5C5C, 0xFFFFFFFF};
+    private static class Hud {
+        final String name;
+        final int startX, startY;
+        int x, y, color, w = 60, h = 16;
+        float scale = 1;
+        boolean on, background = true;
+
+        Hud(String name, int x, int y, int color, boolean on) {
+            this.name = name;
+            this.x = startX = x;
+            this.y = startY = y;
+            this.color = color;
+            this.on = on;
+        }
+    }
+    private final Hud afkHud = new Hud("AFK status", 6, 6, 0, true);
+    private final Hud spotifyHud = new Hud("Spotify", 6, 26, 0, true);
+    private final Hud fpsHud = new Hud("FPS", 6, 82, 1, false);
+    private final Hud coordsHud = new Hud("Coordinates", 6, 102, 3, false);
+    private final Hud keysHud = new Hud("Keystrokes", 6, 122, 6, false);
+    private final Hud[] huds = {afkHud, spotifyHud, fpsHud, coordsHud, keysHud};
 
     // Spotify state, filled in by the background thread
     private record Track(String title, String artist, long position, long length,
@@ -71,18 +96,12 @@ public class AfkMod implements ClientModInitializer {
                 "Open AFK Menu", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT,
                 KeyMapping.Category.MISC));
 
+        loadSettings();
+
         HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("afkmod", "status"),
                 (graphics, delta) -> {
-                    int y = 6;
-                    if (showAfkHud) {
-                        var font = Minecraft.getInstance().font;
-                        String text = enabled ? "AFK ON" : "AFK OFF";
-                        card(graphics, 6, y, font.width(text) + 22, 16, 0xC0101014);
-                        card(graphics, 11, y + 5, 6, 6, enabled ? 0xFF1ED760 : 0xFFFF5C5C);
-                        graphics.drawString(font, text, 22, y + 4, 0xFFFFFFFF, false);
-                        y += 20;
-                    }
-                    if (showSpotify) drawSpotify(graphics, 6, y);
+                    if (Minecraft.getInstance().screen instanceof Menu) return;
+                    for (Hud hud : huds) if (hud.on) drawHud(graphics, hud);
                 });
 
         startSpotifyThread();
@@ -151,35 +170,116 @@ public class AfkMod implements ClientModInitializer {
         return (seconds / 60) + ":" + String.format("%02d", seconds % 60);
     }
 
-    private void drawSpotify(GuiGraphics g, int x, int y) {
+    private void drawHud(GuiGraphics g, Hud hud) {
+        g.pose().pushMatrix();
+        g.pose().translate(hud.x, hud.y);
+        g.pose().scale(hud.scale, hud.scale);
+        var client = Minecraft.getInstance();
+        int accent = COLORS[hud.color];
+        if (hud == afkHud) {
+            textHud(g, hud, enabled ? "AFK ON" : "AFK OFF", enabled ? accent : 0xFF9A9A9A);
+        } else if (hud == fpsHud) {
+            textHud(g, hud, client.getFps() + " FPS", accent);
+        } else if (hud == coordsHud) {
+            var pos = client.player == null ? null : client.player.blockPosition();
+            textHud(g, hud, pos == null ? "XYZ -" :
+                    "XYZ " + pos.getX() + " " + pos.getY() + " " + pos.getZ(), accent);
+        } else if (hud == keysHud) {
+            hud.w = 56;
+            hud.h = 50;
+            key(g, hud, "W", 19, 0, 18, client.options.keyUp.isDown());
+            key(g, hud, "A", 0, 17, 18, client.options.keyLeft.isDown());
+            key(g, hud, "S", 19, 17, 18, client.options.keyDown.isDown());
+            key(g, hud, "D", 38, 17, 18, client.options.keyRight.isDown());
+            key(g, hud, "SPACE", 0, 34, 56, client.options.keyJump.isDown());
+        } else {
+            drawSpotify(g, hud);
+        }
+        g.pose().popMatrix();
+    }
+
+    private void textHud(GuiGraphics g, Hud hud, String text, int color) {
+        var font = Minecraft.getInstance().font;
+        hud.w = font.width(text) + 12;
+        hud.h = 16;
+        if (hud.background) card(g, 0, 0, hud.w, hud.h, 0xC0101014);
+        g.drawString(font, text, 6, 4, color, !hud.background);
+    }
+
+    private void key(GuiGraphics g, Hud hud, String text, int x, int y, int w, boolean down) {
+        if (hud.background || down) card(g, x, y, w, 16, down ? COLORS[hud.color] : 0xC0101014);
+        g.drawCenteredString(Minecraft.getInstance().font, text, x + w / 2, y + 4,
+                down ? 0xFF000000 : 0xFFFFFFFF);
+    }
+
+    private void drawSpotify(GuiGraphics g, Hud hud) {
         var font = Minecraft.getInstance().font;
         Track t = track;
         if (t == null) {
-            card(g, x, y, font.width(spotifyStatus) + 12, 16, 0xC0101014);
-            g.drawString(font, spotifyStatus, x + 6, y + 4, 0xFFB3B3B3, false);
+            textHud(g, hud, spotifyStatus, 0xFFB3B3B3);
             return;
         }
-        card(g, x, y, 180, 52, 0xC0101014);
+        hud.w = 180;
+        hud.h = 52;
+        if (hud.background) card(g, 0, 0, 180, 52, 0xC0101014);
         if (hasCover) {
-            g.blit(RenderPipelines.GUI_TEXTURED, COVER, x + 5, y + 5, 0, 0, 42, 42, 42, 42);
+            g.blit(RenderPipelines.GUI_TEXTURED, COVER, 5, 5, 0, 0, 42, 42, 42, 42);
         } else {
-            card(g, x + 5, y + 5, 42, 42, 0xFF282828);
+            card(g, 5, 5, 42, 42, 0xFF282828);
         }
-        int left = x + 53;
+        int left = 53;
         int width = 121;
-        g.drawString(font, font.plainSubstrByWidth(t.title(), width), left, y + 6, 0xFFFFFFFF, false);
-        g.drawString(font, font.plainSubstrByWidth(t.artist(), width), left, y + 17, 0xFFB3B3B3, false);
+        g.drawString(font, font.plainSubstrByWidth(t.title(), width), left, 6, 0xFFFFFFFF, false);
+        g.drawString(font, font.plainSubstrByWidth(t.artist(), width), left, 17, 0xFFB3B3B3, false);
 
         long now = t.position();
         if (t.playing()) now += System.currentTimeMillis() - t.readAt();
         now = Math.max(0, Math.min(now, t.length()));
         int filled = t.length() > 0 ? (int) (width * now / t.length()) : 0;
-        g.fill(left, y + 31, left + width, y + 33, 0xFF404040);
-        g.fill(left, y + 31, left + filled, y + 33, 0xFF1ED760);
+        g.fill(left, 31, left + width, 33, 0xFF404040);
+        g.fill(left, 31, left + filled, 33, COLORS[hud.color]);
 
-        g.drawString(font, time(now / 1000), left, y + 38, 0xFFB3B3B3, false);
+        g.drawString(font, time(now / 1000), left, 38, 0xFFB3B3B3, false);
         String total = time(t.length() / 1000);
-        g.drawString(font, total, left + width - font.width(total), y + 38, 0xFFB3B3B3, false);
+        g.drawString(font, total, left + width - font.width(total), 38, 0xFFB3B3B3, false);
+    }
+
+    private static Path settingsFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("afkmod.properties");
+    }
+
+    private void saveSettings() {
+        Properties p = new Properties();
+        for (Hud h : huds) {
+            p.setProperty(h.name, h.x + "," + h.y + "," + h.color + "," + h.scale
+                    + "," + h.on + "," + h.background);
+        }
+        p.setProperty("autoRejoin", String.valueOf(autoRejoin));
+        try (var out = Files.newOutputStream(settingsFile())) {
+            p.store(out, "AFK Mod");
+        } catch (Exception ignored) {
+            // settings just won't be remembered
+        }
+    }
+
+    private void loadSettings() {
+        Properties p = new Properties();
+        try (var in = Files.newInputStream(settingsFile())) {
+            p.load(in);
+            autoRejoin = Boolean.parseBoolean(p.getProperty("autoRejoin", "true"));
+            for (Hud h : huds) {
+                String[] v = p.getProperty(h.name, "").split(",");
+                if (v.length != 6) continue;
+                h.x = Integer.parseInt(v[0]);
+                h.y = Integer.parseInt(v[1]);
+                h.color = Math.floorMod(Integer.parseInt(v[2]), COLORS.length);
+                h.scale = Float.parseFloat(v[3]);
+                h.on = Boolean.parseBoolean(v[4]);
+                h.background = Boolean.parseBoolean(v[5]);
+            }
+        } catch (Exception ignored) {
+            // first run: use the defaults
+        }
     }
 
     private void loadCover(Minecraft client) {
@@ -293,70 +393,132 @@ public class AfkMod implements ClientModInitializer {
         thread.start();
     }
 
+    // Left click: toggle or drag. Right click: customise.
     private class Menu extends Screen {
-        private static final String[] NAMES = {"AFK mode", "Auto rejoin", "AFK HUD", "Spotify HUD"};
-        private final float[] knob = new float[NAMES.length];
-        private long lastFrame = System.currentTimeMillis();
-        private float open = 0;
+        private Hud selected;   // has its settings box open
+        private Hud dragging;
+        private int grabX, grabY;
 
         Menu() {
             super(Component.literal("AFK Mod"));
-            for (int i = 0; i < knob.length; i++) knob[i] = value(i) ? 1 : 0;
         }
 
-        private boolean value(int row) {
-            return switch (row) {
-                case 0 -> enabled;
-                case 1 -> autoRejoin;
-                case 2 -> showAfkHud;
-                default -> showSpotify;
-            };
+        private int panelX() { return width / 2 - 75; }
+        private int panelY() { return Math.max(4, height / 2 - 90); }
+        private int boxX() { return Math.min(panelX() + 156, width - 104); }
+
+        private void row(GuiGraphics g, int x, int y, int w, String text, String value,
+                         int color, int mouseX, int mouseY) {
+            card(g, x, y, w, 18, inside(mouseX, mouseY, x, y, w, 18) ? 0xFF2A2A32 : 0xFF1C1C22);
+            g.drawString(font, text, x + 6, y + 5, 0xFFEDEDED, false);
+            g.drawString(font, value, x + w - 6 - font.width(value), y + 5, color, false);
         }
 
-        private int panelX() { return width / 2 - 90; }
-        private int panelY() { return height / 2 - 70; }
-        private int rowY(int row) { return panelY() + 30 + row * 26; }
+        private boolean inside(double mx, double my, int x, int y, int w, int h) {
+            return mx >= x && mx < x + w && my >= y && my < y + h;
+        }
 
         @Override
         public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
             super.render(g, mouseX, mouseY, delta);
-            long now = System.currentTimeMillis();
-            float step = Math.min(1f, (now - lastFrame) / 80f);
-            lastFrame = now;
-            open += (1 - open) * step;
+            for (Hud hud : huds) if (hud.on) drawHud(g, hud);
 
-            int x = panelX();
-            int slide = Math.round((1 - open) * 12);
-            card(g, x, panelY() + slide, 180, 140, 0xF0121216);
-            g.drawCenteredString(font, title, width / 2, panelY() + 11 + slide, 0xFFFFFFFF);
+            int x = panelX(), y = panelY();
+            card(g, x, y, 150, 180, 0xF0121216);
+            g.drawCenteredString(font, title, x + 75, y + 7, 0xFFFFFFFF);
+            for (int i = 0; i < 2 + huds.length; i++) {
+                String name = i == 0 ? "AFK mode" : i == 1 ? "Auto rejoin" : huds[i - 2].name;
+                boolean on = i == 0 ? enabled : i == 1 ? autoRejoin : huds[i - 2].on;
+                row(g, x + 5, y + 21 + i * 20, 140, name, on ? "ON" : "OFF",
+                        on ? 0xFF1ED760 : 0xFF8A8A92, mouseX, mouseY);
+            }
+            g.drawCenteredString(font, "Drag to move, right click to edit",
+                    width / 2, Math.min(height - 10, y + 184), 0xFFB3B3B3);
 
-            for (int i = 0; i < NAMES.length; i++) {
-                int y = rowY(i) + slide;
-                boolean hover = mouseX >= x + 8 && mouseX < x + 172 && mouseY >= y && mouseY < y + 22;
-                card(g, x + 8, y, 164, 22, hover ? 0xFF2A2A32 : 0xFF1C1C22);
-                g.drawString(font, NAMES[i], x + 16, y + 7, 0xFFEDEDED, false);
-                knob[i] += ((value(i) ? 1 : 0) - knob[i]) * step;
-                card(g, x + 140, y + 5, 24, 12, value(i) ? 0xFF1ED760 : 0xFF4A4A52);
-                card(g, x + 142 + Math.round(knob[i] * 12), y + 7, 8, 8, 0xFFFFFFFF);
+            if (selected != null) {
+                int bx = boxX();
+                card(g, bx, y, 100, 106, 0xF0121216);
+                g.drawCenteredString(font, selected.name, bx + 50, y + 7, COLORS[selected.color]);
+                row(g, bx + 4, y + 21, 92, "Colour", "■", COLORS[selected.color], mouseX, mouseY);
+                row(g, bx + 4, y + 41, 92, "Size", Math.round(selected.scale * 100) + "%",
+                        0xFFFFFFFF, mouseX, mouseY);
+                row(g, bx + 4, y + 61, 92, "Background", selected.background ? "ON" : "OFF",
+                        0xFFFFFFFF, mouseX, mouseY);
+                row(g, bx + 4, y + 81, 92, "Reset", "", 0xFFFFFFFF, mouseX, mouseY);
             }
         }
 
         @Override
         public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
-            int x = panelX();
-            for (int i = 0; i < NAMES.length; i++) {
-                if (event.button() == 0 && event.x() >= x + 8 && event.x() < x + 172
-                        && event.y() >= rowY(i) && event.y() < rowY(i) + 22) {
-                    switch (i) {
-                        case 0 -> toggleAfk();
-                        case 1 -> autoRejoin = !autoRejoin;
-                        case 2 -> showAfkHud = !showAfkHud;
-                        default -> showSpotify = !showSpotify;
+            double mx = event.x(), my = event.y();
+            boolean right = event.button() == 1;
+            int x = panelX(), y = panelY();
+
+            if (selected != null && inside(mx, my, boxX(), y, 100, 106)) {
+                if (inside(mx, my, boxX(), y + 21, 100, 20)) {
+                    selected.color = (selected.color + 1) % COLORS.length;
+                } else if (inside(mx, my, boxX(), y + 41, 100, 20)) {
+                    // left click: bigger, right click: smaller
+                    selected.scale = Math.max(0.5f, Math.min(2f, selected.scale + (right ? -0.25f : 0.25f)));
+                } else if (inside(mx, my, boxX(), y + 61, 100, 20)) {
+                    selected.background = !selected.background;
+                } else if (inside(mx, my, boxX(), y + 81, 100, 20)) {
+                    selected.x = selected.startX;
+                    selected.y = selected.startY;
+                    selected.scale = 1;
+                    selected.background = true;
+                }
+                return true;
+            }
+
+            if (inside(mx, my, x, y, 150, 180)) {
+                for (int i = 0; i < 2 + huds.length; i++) {
+                    if (!inside(mx, my, x + 5, y + 21 + i * 20, 140, 18)) continue;
+                    if (i >= 2 && right) selected = huds[i - 2];
+                    else if (i >= 2) huds[i - 2].on = !huds[i - 2].on;
+                    else if (i == 0) toggleAfk();
+                    else autoRejoin = !autoRejoin;
+                }
+                return true;
+            }
+
+            for (int i = huds.length - 1; i >= 0; i--) {
+                Hud hud = huds[i];
+                if (hud.on && inside(mx, my, hud.x, hud.y,
+                        (int) (hud.w * hud.scale), (int) (hud.h * hud.scale))) {
+                    if (right) {
+                        selected = hud;
+                    } else {
+                        dragging = hud;
+                        grabX = (int) mx - hud.x;
+                        grabY = (int) my - hud.y;
                     }
                     return true;
                 }
             }
-            return super.mouseClicked(event, doubleClick);
+            selected = null;
+            return true;
+        }
+
+        @Override
+        public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
+            if (dragging == null) return false;
+            int maxX = Math.max(0, width - (int) (dragging.w * dragging.scale));
+            int maxY = Math.max(0, height - (int) (dragging.h * dragging.scale));
+            dragging.x = Math.max(0, Math.min(maxX, (int) event.x() - grabX));
+            dragging.y = Math.max(0, Math.min(maxY, (int) event.y() - grabY));
+            return true;
+        }
+
+        @Override
+        public boolean mouseReleased(MouseButtonEvent event) {
+            dragging = null;
+            return true;
+        }
+
+        @Override
+        public void removed() {
+            saveSettings();
         }
 
         @Override
